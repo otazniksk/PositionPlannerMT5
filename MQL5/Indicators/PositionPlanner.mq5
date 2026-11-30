@@ -42,7 +42,7 @@
 #property copyright   "Copyright 2026, otaznik.sk - Michal Škop"
 #property link        "https://www.mql5.com/en/users/otazniksk"
 // Internal version: raise it with every change (shown in the chart's indicator list).
-#define PP_VERSION "1.16"
+#define PP_VERSION "1.23"
 #property version     PP_VERSION
 #property description "TradingView-style Long/Short position planner: draw boxes, drag Entry/Stop/Target,"
 #property description "lot size by risk, R:R, trade result simulated on real bars, statistics, navigation, JSON export."
@@ -175,6 +175,8 @@ struct SDrag
 
 SPos   g_pos[];
 SDrag  g_drag;
+bool   g_dlgScroll    = false;   // chart scrolling switched off for the order dialog
+bool   g_dlgScrollWas = true;
 int    g_active      = -1;
 int    g_sel[];               // Ctrl+click: further selected boxes (besides g_active)
 int    g_nextId      = 1;
@@ -4141,6 +4143,18 @@ void MaybeBackup()
 int OnInit()
   {
    IndicatorSetString(INDICATOR_SHORTNAME, PP_VERSION);
+   // tells the order script that this indicator protects its confirmation dialog;
+   // the text is a heartbeat (OnTimer), so a marker left by an old / removed instance is not trusted
+   EventSetTimer(1);
+   if(ObjectFind(0, "PPO_CAP") < 0)
+     {
+      ObjectCreate(0, "PPO_CAP", OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, "PPO_CAP", OBJPROP_XDISTANCE, -1000);
+      ObjectSetInteger(0, "PPO_CAP", OBJPROP_YDISTANCE, -1000);
+      ObjectSetInteger(0, "PPO_CAP", OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, "PPO_CAP", OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, "PPO_CAP", OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
+     }
    // a menu brought back by MT5's Ctrl+Z (older versions deleted it) shows as an empty frame
    if(ObjectFind(0, MenuObj()) >= 0)
       ObjectSetInteger(0, MenuObj(), OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
@@ -4188,16 +4202,30 @@ int OnInit()
    return(INIT_SUCCEEDED);
   }
 
+void OnTimer()
+  {
+   if(ObjectFind(0, "PPO_CAP") >= 0)
+      ObjectSetString(0, "PPO_CAP", OBJPROP_TEXT, IntegerToString((long)GetTickCount64()));
+   OrderDialogOpen();   // closed dialog without a mouse event / tick, or a crash: scrolling back on
+  }
+
 void OnDeinit(const int reason)
   {
+   EventKillTimer();
    if(g_drag.on)
       ChartSetInteger(0, CHART_MOUSE_SCROLL, g_drag.scrollWas);
+   if(g_dlgScroll)
+     {
+      ChartSetInteger(0, CHART_MOUSE_SCROLL, g_dlgScrollWas);
+      ObjectDelete(0, "PPO_DLG_SC");
+     }
    CloseMenu();             // also gives mouse scrolling back
    BlockTradeDrag(false);   // always give trade-level dragging + MT5 context menu back
    // Only a real removal cleans the chart. On input change / recompile / TF change
    // the new instance is already running and reuses these objects.
    if(reason == REASON_REMOVE)
      {
+      ObjectDelete(0, "PPO_CAP");   // the order script falls back to its classic confirmation
       ObjectsDeleteAll(0, UIP);
       ObjectsDeleteAll(0, PFX);
      }
@@ -4219,6 +4247,8 @@ int OnCalculate(const int rates_total,
                 const int &spread[])
   {
    CheckEntryAlerts();
+   if(g_dlgScroll || ObjectFind(0, "PPO_DLG") >= 0)
+      OrderDialogOpen();   // the dialog may have closed without a mouse event: scroll back on
    // the visible (active / hovered) box follows every tick, like MT5's P&L
    if(!g_drag.on)
      {
@@ -4688,6 +4718,70 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
      }
   }
 
+// The order script's dialog is open (and the script still runs: its heartbeat is fresh).
+// A dialog left behind by a crashed / killed terminal is removed, so it never blocks the mouse.
+bool OrderDialogOpen()
+  {
+   bool open = false;
+   if(ObjectFind(0, "PPO_DLG") >= 0)
+     {
+      long beat = StringToInteger(ObjectGetString(0, "PPO_DLG_HB", OBJPROP_TEXT));
+      long age  = (long)GetTickCount64() - beat;
+      open = beat > 0 && age >= 0 && age < 3000;   // negative: saved before a reboot
+     }
+   if(open)
+     {
+      if(!g_dlgScroll)
+        {
+         // a drag or the menu in progress ends first; then a click on the dialog
+         // must not scroll the chart
+         if(g_drag.on)
+            EndDrag();
+         CloseMenu();
+         // a value saved by an earlier instance is the real original (scrolling is off now)
+         if(ObjectFind(0, "PPO_DLG_SC") >= 0)
+            g_dlgScrollWas = ObjectGetString(0, "PPO_DLG_SC", OBJPROP_TEXT) == "1";
+         else
+            g_dlgScrollWas = (bool)ChartGetInteger(0, CHART_MOUSE_SCROLL);
+         // kept on the chart too, so a new instance (after a crash) can give it back
+         if(ObjectFind(0, "PPO_DLG_SC") < 0)
+           {
+            ObjectCreate(0, "PPO_DLG_SC", OBJ_LABEL, 0, 0, 0);
+            ObjectSetInteger(0, "PPO_DLG_SC", OBJPROP_XDISTANCE, -1000);
+            ObjectSetInteger(0, "PPO_DLG_SC", OBJPROP_YDISTANCE, -1000);
+            ObjectSetInteger(0, "PPO_DLG_SC", OBJPROP_SELECTABLE, false);
+            ObjectSetInteger(0, "PPO_DLG_SC", OBJPROP_HIDDEN, true);
+            ObjectSetInteger(0, "PPO_DLG_SC", OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
+           }
+         ObjectSetString(0, "PPO_DLG_SC", OBJPROP_TEXT, g_dlgScrollWas ? "1" : "0");
+         ChartSetInteger(0, CHART_MOUSE_SCROLL, false);
+         g_dlgScroll = true;
+        }
+      return true;
+     }
+   if(g_dlgScroll)
+     {
+      ChartSetInteger(0, CHART_MOUSE_SCROLL, g_dlgScrollWas);
+      g_dlgScroll = false;
+      ObjectDelete(0, "PPO_DLG_SC");
+     }
+   else
+      if(ObjectFind(0, "PPO_DLG_SC") >= 0)   // left by an instance that ended while a dialog was open
+        {
+         ChartSetInteger(0, CHART_MOUSE_SCROLL, ObjectGetString(0, "PPO_DLG_SC", OBJPROP_TEXT) == "1");
+         ObjectDelete(0, "PPO_DLG_SC");
+        }
+   if(ObjectFind(0, "PPO_DLG") < 0)
+      return false;
+   ObjectDelete(0, "PPO_DLG_SEND");
+   ObjectDelete(0, "PPO_DLG_CANCEL");
+   ObjectDelete(0, "PPO_DLG_HB");
+   ObjectDelete(0, "PPO_DLG_MOUSE");
+   ObjectDelete(0, "PPO_DLG");
+   ChartRedraw();
+   return false;
+  }
+
 void HandleChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
   {
    if(id == CHARTEVENT_MOUSE_MOVE)
@@ -4697,6 +4791,26 @@ void HandleChartEvent(const int id, const long &lparam, const double &dparam, co
       int  state = (int)StringToInteger(sparam);
       bool down  = (state & 1) != 0;
       bool rdown = (state & 2) != 0;
+      // the order script's confirmation dialog is open: clicks belong to it - never
+      // deselect / move / delete the box that is being confirmed
+      if(OrderDialogOpen())
+        {
+         // the script gets no mouse events: hand it the mouse position (button hover)
+         string mo = "PPO_DLG_MOUSE";
+         if(ObjectFind(0, mo) < 0)
+           {
+            ObjectCreate(0, mo, OBJ_LABEL, 0, 0, 0);
+            ObjectSetInteger(0, mo, OBJPROP_XDISTANCE, -1000);
+            ObjectSetInteger(0, mo, OBJPROP_YDISTANCE, -1000);
+            ObjectSetInteger(0, mo, OBJPROP_SELECTABLE, false);
+            ObjectSetInteger(0, mo, OBJPROP_HIDDEN, true);
+            ObjectSetInteger(0, mo, OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
+           }
+         ObjectSetString(0, mo, OBJPROP_TEXT, StringFormat("%d|%d", x, y));
+         g_mouseDown = down;
+         g_rDown     = rdown;
+         return;
+        }
       // right button pressed over a box -> our menu (MT5's menu is off there)
       if(rdown && !g_rDown)
         {
@@ -4767,6 +4881,14 @@ void HandleChartEvent(const int id, const long &lparam, const double &dparam, co
       return;
      }
 
+   // order dialog open: Esc = Cancel, every other key is ignored (no Delete of the box)
+   if(id == CHARTEVENT_KEYDOWN && OrderDialogOpen())
+     {
+      if(lparam == 27)
+         ObjectSetInteger(0, "PPO_DLG_CANCEL", OBJPROP_STATE, true);
+      return;
+     }
+
    if(id == CHARTEVENT_KEYDOWN && lparam == 27 && g_menuId >= 0)   // Esc closes the menu
      {
       CloseMenu();
@@ -4794,6 +4916,11 @@ void HandleChartEvent(const int id, const long &lparam, const double &dparam, co
       if(StringFind(sparam, UIP) == 0)
         {
          ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         if(OrderDialogOpen())
+           {
+            ChartRedraw();
+            return;   // no panel actions while the order dialog is open
+           }
          OnButton(StringSubstr(sparam, StringLen(UIP)));
          ChartRedraw();
         }

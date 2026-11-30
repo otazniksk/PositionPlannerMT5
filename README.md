@@ -36,6 +36,11 @@ list, e.g. *PositionPlanner (1.01)*, so you can see which build is running.
      **Compile** (F7).
 3. Drag **PositionPlanner** from the Navigator onto a chart.
 
+After updating the indicator, check its version in the chart's indicator list (Ctrl+I). If the
+old version still runs, it has to be added again – but **removing the indicator deletes its boxes**
+from the chart. So first click **Export** (or use *Auto backup*), then remove and add the indicator
+and click **Restore** twice. The script needs nothing: it loads the new version every time it runs.
+
 ## Position Planner (indicator)
 
 ### Usage
@@ -205,9 +210,20 @@ Places an order from the **active** (clicked) box on the chart. It always asks t
    - *Market: max price change after confirmation / slippage* (points, default 10) – checked
      before sending; the server enforces it as slippage only with Instant / Request execution.
      With Market execution the broker fills at its current price (the confirmation says so).
-2. **Confirmation** with the order, Stop / Target with money and %, R:R, the margin of this order
-   and the free margin (after the order for market, now for pending) – each shown only when MT5
-   can calculate it exactly. **Yes** sends, **No** (default) does nothing.
+2. **Confirmation dialog** on the chart (dark or light, following the chart background): a
+   colored LONG / SHORT header with the box number, symbol and timeframe, the order (e.g.
+   *SELL LIMIT 0.03 lot @ 1.09060*) with the current price, and a table with Stop / Target
+   (price, money, % of balance), R:R, the margin of this order and the free margin (after the
+   order for market, now for pending) – each shown only when MT5 can calculate it exactly.
+   **Send …** (the button names the order) sends, **Cancel** does nothing; the button under the
+   mouse lights up (the indicator passes the mouse position to the script). **Esc** = Cancel;
+   there is deliberately no key for Send. Without a click the dialog closes after 60 s without
+   sending. While the dialog is open the indicator ignores clicks on the chart and on its panel
+   and all keys except Esc (no Delete), and the chart does not scroll, so the box being confirmed
+   cannot be changed by a stray click. The dialog grows with long texts and with Windows display
+   scaling. It needs PositionPlanner 1.22 or newer running on the chart: with an older indicator, or when
+   the dialog cannot be drawn (e.g. the chart is too small), the script asks with the classic
+   Windows Yes / No box instead (No is the default).
 
 Stop, Target, lots and comment `PositionPlanner #<box>` come from the box. Boxes linked to a real
 trade are refused. Requires **Algo Trading** to be enabled.
