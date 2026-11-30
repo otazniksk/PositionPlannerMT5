@@ -57,6 +57,10 @@ list, e.g. *PositionPlanner (1.01)*, so you can see which build is running.
 - **Right-click** a box: Lock / Unlock, Export box (this box only, to
   `MQL5\Files\PositionPlanner\<symbol>_<TF>_<time>_box<id>.json`, works without the Export button), Delete.
 - **Delete** key removes the active box, **Esc** cancels placement or closes the menu.
+- **Undo** (panel button, can be hidden in inputs) undoes the last change of the boxes: a new box, a drag (move, levels, width), Lock /
+  Unlock, Delete, Clear all and Restore – up to 30 steps back. The undo history is kept only while
+  the indicator runs: changing the timeframe, the symbol or the inputs starts a new one.
+  (Ctrl+Z is MT5's own shortcut for undoing object deletion and never reaches the indicator.)
 - **Ctrl+click** boxes to select several: each one shows its labels like the active box,
   Ctrl+click a selected box again to deselect it, a normal click (or a click on the empty chart)
   ends the selection. The **Delete** key or *Delete n boxes* in the right-click menu of a selected
@@ -93,6 +97,23 @@ list, e.g. *PositionPlanner (1.01)*, so you can see which build is running.
   are hidden, and they come back when the chart returns to their symbol. **Clear all** removes
   only the boxes of the current symbol.
 
+### Entry alert
+Off by default – enable *Alert when price reaches a box entry* in inputs. When the price the chart is
+built from (Bid, or Last on exchange symbols) crosses the entry of a box while the current time is inside
+the box, the indicator shows an MT5 alert with sound: *PositionPlanner EURUSD M30: Long box 3 entry
+1.09817 reached* (the number is the panel counter `◄ n / total ►`). Optionally also a push
+notification to the MetaTrader app on your phone (enable it in inputs and set your MetaQuotes ID in
+**Tools → Options → Notifications**).
+- Each box alerts once; moving its entry arms the alert again. After the indicator is reloaded
+  (timeframe or inputs changed) a box can alert once more if the price crosses its entry again
+  within the same bar.
+- No alert for a box whose entry was already reached on an earlier bar, and none for boxes linked to
+  a real trade (that trade is already open). While MT5 is still loading the history (or the chart
+  history does not reach back to the start of the box), no alert is given (it could not tell whether the entry was reached before).
+- Push notifications are limited by MT5 (about 2 per second, 10 per minute); a push that MT5
+  refuses is reported in the Experts log, the popup alert is shown anyway.
+- Only while MT5 is running with the chart open – it is not a server-side alert.
+
 ### Box from a real trade
 Click **Long** or **Short**, then click a trade arrow on the chart. The box is linked to that
 position and shows its real result from the account history: entry, initial SL/TP, exit,
@@ -108,7 +129,7 @@ or editing its levels turns it into a normal simulated box.
   left out of the statistics – it is never replaced by a simulated result.
 
 ### Panel
-`Long | Short | Lock | Hide | Stats | Export | Restore | Clear all | ◄ n / total ►`
+`Long | Short | Lock | Hide | Stats | Export | Restore | Clear all | Undo | ◄ n / total ►`
 - **Stats**: boxes, triggered, win / loss / break-even / open, win rate, total in R and money
   (*money n/a* when a counted box has no money result; *n/a* = linked boxes without history).
   *Max drawdown*: the largest fall of the running total (in R and money) from its previous peak,
@@ -167,8 +188,11 @@ right-click menu are temporarily disabled, so you can never move a real SL/TP by
 ### Inputs
 - Risk mode (% of balance, % of equity, fixed money, fixed lots) and risk value
 - Default SL (0 = auto 1.5 × ATR14), default R:R, box width in bars, pip size mode, snap
-- Colors, zone / trade area opacity, font size, panel corner and offsets
-- Show Export (and Restore) button, export only locked boxes, auto backup, debug log
+- Colors, zone / trade area opacity, font size, panel corner and offsets, show Undo button (on by
+  default)
+- Show Export (and Restore) button, export only locked boxes, auto backup
+- Entry alert (popup + sound) and push notification, both off by default
+- Debug log
 
 ## Position Planner Order (optional script)
 

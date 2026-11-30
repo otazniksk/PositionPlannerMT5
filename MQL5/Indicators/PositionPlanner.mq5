@@ -42,7 +42,7 @@
 #property copyright   "Copyright 2026, otaznik.sk - Michal Škop"
 #property link        "https://www.mql5.com/en/users/otazniksk"
 // Internal version: raise it with every change (shown in the chart's indicator list).
-#define PP_VERSION "1.11"
+#define PP_VERSION "1.16"
 #property version     PP_VERSION
 #property description "TradingView-style Long/Short position planner: draw boxes, drag Entry/Stop/Target,"
 #property description "lot size by risk, R:R, trade result simulated on real bars, statistics, navigation, JSON export."
@@ -101,11 +101,16 @@ input group "Panel"
 input ENUM_PANEL_CORNER InpCorner     = PANEL_LEFT_LOWER; // Panel corner
 input int               InpPanelX     = 10;               // Panel X offset (px)
 input int               InpPanelY     = 10;               // Panel Y offset (px)
+input bool              InpShowUndo   = true;             // Show Undo button
 
 input group "Export"
 input bool              InpShowExport = false;            // Show Export button (JSON to MQL5\Files\PositionPlanner)
 input bool              InpExportLockedOnly = false;      // Export only locked boxes
 input bool              InpAutoBackup = false;            // Auto backup after every change (MQL5\Files\PositionPlanner\backup)
+
+input group "Alerts"
+input bool              InpAlertEntry = false;            // Alert (popup + sound) when price reaches a box entry
+input bool              InpAlertPush  = false;            // Also send a push notification (MetaQuotes ID in Options)
 
 input group "Debug"
 input bool              InpDebug      = false;            // Debug: log to Experts tab
@@ -1721,9 +1726,9 @@ void UpdateAllBadges()
 //| Panel                                                            |
 //+------------------------------------------------------------------+
 // Panel layout: key order + widths. A small extra gap separates the navigation group.
-string g_btnKeys[] = {"LONG", "SHORT", "LOCK", "HIDE", "STATS", "EXPORT", "RESTORE", "CLEAR", "PREV", "CNT", "NEXT"};
-int    g_btnW[]    = {BTN_W,  BTN_W,   BTN_W,  BTN_W,  BTN_W,   BTN_W,    BTN_W,     64,      24,     50,    24};
-int    g_btnN      = 11;     // buttons in the current layout (static arrays, so a counter instead of resizing)
+string g_btnKeys[] = {"LONG", "SHORT", "LOCK", "HIDE", "STATS", "EXPORT", "RESTORE", "CLEAR", "UNDO", "PREV", "CNT", "NEXT"};
+int    g_btnW[]    = {BTN_W,  BTN_W,   BTN_W,  BTN_W,  BTN_W,   BTN_W,    BTN_W,     64,      BTN_W,  24,     50,    24};
+int    g_btnN      = 12;     // buttons in the current layout (static arrays, so a counter instead of resizing)
 #define NAV_EXTRA_GAP 8
 
 int BtnIndex(const string key)
@@ -1830,6 +1835,7 @@ void CreatePanel()
    MakeButton("EXPORT", "Export", cBtn, cBtnText, "Export boxes and their simulated results to JSON (MQL5\\Files\\PositionPlanner)");
    MakeButton("RESTORE", "Restore", cBtn, cBtnText, "Restore boxes from the newest backup / export of this symbol and timeframe (click twice)");
    MakeButton("CLEAR", "Clear all", cBtn, cBtnText, "Delete ALL boxes incl. locked ones (click twice). Active box: Delete key");
+   MakeButton("UNDO", "Undo",   cBtn, cBtnText, "Undo the last change of the boxes (new, move, lock, delete, clear all, restore)");
    MakeButton("PREV", "◄",      cBtn, cBtnText, "Previous box on the chart (by time)");
    MakeButton("CNT", "0",      cBtn, cBtnText, "Active box / number of boxes - click to jump to the active box");
    MakeButton("NEXT", "►",      cBtn, cBtnText, "Next box on the chart (by time)");
@@ -2580,6 +2586,7 @@ bool BoxFromTrade(const int x, const int y, SPos &p)
 // Adds a prepared box (id assigned here) and activates it.
 void AddBox(SPos &p)
   {
+   PushUndo();
    SetHidden(false);
    p.id = g_nextId++;
    int n = ArraySize(g_pos);
@@ -2592,6 +2599,7 @@ void AddBox(SPos &p)
 
 void NewPos(const int dir, const datetime tc, const double price)
   {
+   PushUndo();
    SetHidden(false);
 
    SPos p;
@@ -2650,7 +2658,7 @@ void DeletePos(const int id)
    if(FindPos(id) < 0)
       return;
    RemoveFromCache(id);              // first, so async delete events for this id are ignored
-   ObjectsDeleteAll(0, PosPrefix(id));
+   SelfDeleteByPrefix(PosPrefix(id)); // tracked: an Undo before the events arrive must not lose the box
    FreeBadges(PosPrefix(id));
    Dbg(StringFormat("deleted id=%d", id));
    if(g_active == id)
@@ -2668,13 +2676,15 @@ void DeleteAllPos()
    // unlocking it) - boxes of other symbols (hidden) stay on the chart
    int ids[];
    int n = ArraySize(g_pos);
+   if(n > 0)
+      PushUndo();
    ArrayResize(ids, n);
    for(int i = 0; i < n; i++)
       ids[i] = g_pos[i].id;
    ArrayResize(g_pos, 0);   // first, so the async delete events are ignored
    for(int i = 0; i < n; i++)
      {
-      ObjectsDeleteAll(0, PosPrefix(ids[i]));
+      SelfDeleteByPrefix(PosPrefix(ids[i]));   // tracked (see DeletePos)
       FreeBadges(PosPrefix(ids[i]));
      }
    g_active  = -1;
@@ -2776,6 +2786,15 @@ void DeleteSelected()
   {
    int ids[];
    int n = SelectedIds(ids), skipped = 0;
+   bool any = false;
+   for(int k = 0; k < n; k++)
+     {
+      int i = FindPos(ids[k]);
+      if(i >= 0 && !g_pos[i].locked)
+         any = true;
+     }
+   if(any)
+      PushUndo();
    for(int k = 0; k < n; k++)
      {
       int i = FindPos(ids[k]);
@@ -2787,6 +2806,174 @@ void DeleteSelected()
          DeletePos(ids[k]);
      }
    Dbg(StringFormat("delete selected: %d box(es), %d locked skipped", n - skipped, skipped));
+  }
+
+//+------------------------------------------------------------------+
+//| Undo (Ctrl+Z): snapshots of all boxes of this symbol              |
+//+------------------------------------------------------------------+
+#define UNDO_MAX 30
+SPos g_undoBuf[];   // snapshots stored one after another
+int  g_undoLen[];   // number of boxes of each snapshot
+
+void PushUndoState(const SPos &st[])
+  {
+   if(!InpShowUndo)
+      return;   // no Undo button -> no history
+   int ns = ArraySize(g_undoLen);
+   if(ns >= UNDO_MAX)   // drop the oldest snapshot
+     {
+      int drop = g_undoLen[0], nb = ArraySize(g_undoBuf);
+      for(int k = drop; k < nb; k++)
+         g_undoBuf[k - drop] = g_undoBuf[k];
+      ArrayResize(g_undoBuf, nb - drop);
+      for(int k = 1; k < ns; k++)
+         g_undoLen[k - 1] = g_undoLen[k];
+      ns--;
+      ArrayResize(g_undoLen, ns);
+     }
+   int n = ArraySize(st), b = ArraySize(g_undoBuf);
+   ArrayResize(g_undoBuf, b + n);
+   for(int k = 0; k < n; k++)
+      g_undoBuf[b + k] = st[k];
+   ArrayResize(g_undoLen, ns + 1);
+   g_undoLen[ns] = n;
+  }
+
+// Call right before a change of the boxes.
+void PushUndo()
+  {
+   PushUndoState(g_pos);
+  }
+
+void UndoDiscardLast()
+  {
+   int ns = ArraySize(g_undoLen);
+   if(ns == 0)
+      return;
+   ArrayResize(g_undoBuf, ArraySize(g_undoBuf) - g_undoLen[ns - 1]);
+   ArrayResize(g_undoLen, ns - 1);
+  }
+
+void UndoClear()
+  {
+   ArrayResize(g_undoBuf, 0);
+   ArrayResize(g_undoLen, 0);
+  }
+
+// Puts all boxes back to the last snapshot.
+void Undo()
+  {
+   int ns = ArraySize(g_undoLen);
+   if(ns == 0)
+     {
+      Dbg("undo: nothing to undo");
+      return;
+     }
+   int n = g_undoLen[ns - 1], b = ArraySize(g_undoBuf) - n;
+   SPos st[];
+   ArrayResize(st, n);
+   for(int k = 0; k < n; k++)
+      st[k] = g_undoBuf[b + k];
+   UndoDiscardLast();
+   // objects of boxes that disappear or change direction (the name holds the direction)
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      bool keep = false;
+      for(int k = 0; k < n; k++)
+         if(st[k].id == g_pos[i].id && st[k].dir == g_pos[i].dir)
+            keep = true;
+      if(!keep)
+        {
+         SelfDeleteByPrefix(PosPrefix(g_pos[i].id));
+         FreeBadges(PosPrefix(g_pos[i].id));
+        }
+     }
+   ArrayResize(g_pos, n);
+   for(int k = 0; k < n; k++)
+      g_pos[k] = st[k];
+   ArrayResize(g_sel, 0);
+   if(FindPos(g_active) < 0)
+      g_active = -1;
+   if(FindPos(g_hoverId) < 0)
+      g_hoverId = -1;
+   if(n > 0)
+      SetHidden(false);
+   for(int k = 0; k < n; k++)
+      DrawPos(g_pos[k]);
+   Dbg(StringFormat("undo: %d box(es), %d step(s) left", n, ns - 1));
+   UpdatePanel();
+   ChartRedraw();
+  }
+
+//+------------------------------------------------------------------+
+//| Entry alert: price reaches the entry of a planned box             |
+//+------------------------------------------------------------------+
+double g_alertLast = 0;      // Bid of the previous tick
+int    g_alertId[];          // boxes already alerted ...
+double g_alertPx[];          // ... at this entry (moving the entry arms the alert again)
+
+bool AlertedAlready(const int id, const double px)
+  {
+   for(int k = 0; k < ArraySize(g_alertId); k++)
+      if(g_alertId[k] == id && MathAbs(g_alertPx[k] - px) < _Point / 2)
+         return true;
+   return false;
+  }
+
+void CheckEntryAlerts()
+  {
+   if(!InpAlertEntry && !InpAlertPush)
+      return;
+   // the price the chart is built from (Bid, or Last on exchange symbols)
+   bool   useLast = SymbolInfoInteger(_Symbol, SYMBOL_CHART_MODE) == SYMBOL_CHART_MODE_LAST;
+   double bid  = SymbolInfoDouble(_Symbol, useLast ? SYMBOL_LAST : SYMBOL_BID);
+   double last = g_alertLast;
+   if(bid <= 0)
+      return;
+   g_alertLast = bid;
+   if(last <= 0 || last == bid)
+      return;                 // first tick after start: no crossing known yet
+   datetime now = TimeCurrent(), t0 = iTime(_Symbol, _Period, 0);
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      SPos p = g_pos[i];
+      if(p.ticket > 0 || p.entry <= 0)
+         continue;            // real trade box: the trade is already open
+      if(now < p.t1 || now >= BarEndTime(p.t2))
+         continue;            // outside the box time range
+      bool cross = (last < p.entry && bid >= p.entry) || (last > p.entry && bid <= p.entry);
+      if(!cross || AlertedAlready(p.id, p.entry))
+         continue;
+      // history still loading or not reaching back to the box: cannot tell whether it was
+      // triggered before
+      datetime first = (datetime)SeriesInfoInteger(_Symbol, _Period, SERIES_FIRSTDATE);
+      if(!SeriesInfoInteger(_Symbol, _Period, SERIES_SYNCHRONIZED) || first == 0 || first > p.t1)
+         continue;
+      STrade tr;
+      SimTrade(p, tr);
+      if(tr.triggered && tr.tIn < t0)
+         continue;            // entry was already reached on an earlier bar
+      int na = ArraySize(g_alertId);
+      ArrayResize(g_alertId, na + 1);
+      ArrayResize(g_alertPx, na + 1);
+      g_alertId[na] = p.id;
+      g_alertPx[na] = p.entry;
+      int ids[];
+      SortedIds(ids);
+      int num = 0;
+      for(int k = 0; k < ArraySize(ids); k++)
+         if(ids[k] == p.id)
+            num = k + 1;
+      string msg = StringFormat("PositionPlanner %s %s: %s box %d entry %s reached",
+                                _Symbol, TfName(), p.dir > 0 ? "Long" : "Short", num,
+                                DoubleToString(p.entry, _Digits));
+      if(InpAlertEntry)
+         Alert(msg);
+      if(InpAlertPush && !SendNotification(msg))
+         Print("PositionPlanner: push notification failed (", GetLastError(),
+               ") - set MetaQuotes ID in Tools > Options > Notifications");
+      Dbg("entry alert id=" + IntegerToString(p.id));
+     }
   }
 
 void SetActive(const int id, const bool keepSel = false)
@@ -3088,7 +3275,8 @@ void SelfDeleteByPrefix(const string prefix)
       int n = ArraySize(g_selfDel);
       ArrayResize(g_selfDel, n + 1);
       g_selfDel[n] = nm;
-      ObjectDelete(0, nm);
+      if(!ObjectDelete(0, nm))
+         ArrayResize(g_selfDel, n);   // not deleted -> no event will come
      }
   }
 
@@ -3223,6 +3411,16 @@ void EndDrag()
    int i = FindPos(g_drag.id);
    if(i >= 0)
      {
+      if(!SameBoxFull(g_pos[i], g_drag.start))
+        {
+         SPos st[];
+         int n = ArraySize(g_pos);
+         ArrayResize(st, n);
+         for(int k = 0; k < n; k++)
+            st[k] = g_pos[k];
+         st[i] = g_drag.start;   // state before the drag
+         PushUndoState(st);
+        }
       DrawPos(g_pos[i]);
       DbgPos(StringFormat("drag end hit=%d", g_drag.hit), g_pos[i]);
      }
@@ -3351,6 +3549,7 @@ void LoadFromChart()
    int n = ArraySize(g_pos);
    g_active = -1;   // nothing active after load -> badges hidden until hover/click
    ArrayResize(g_sel, 0);
+   UndoClear();     // snapshots belong to the boxes of the previous symbol
    Dbg(StringFormat("loaded %d position(s) from chart, %d of other symbols hidden, removed %d stale object(s), hidden=%d",
                     n, ArraySize(foreign), ArraySize(junk), g_hidden));
   }
@@ -3727,6 +3926,7 @@ void RestoreClick()
          return;
         }
       SetHidden(false);
+      PushUndo();
       int added = 0;
       for(int k = 0; k < ArraySize(bx); k++)
         {
@@ -3740,6 +3940,8 @@ void RestoreClick()
          DrawPos(p);
          added++;
         }
+      if(added == 0)
+         UndoDiscardLast();
       Print("PositionPlanner: restored ", added, " box(es) from ", g_restFile);
       g_restFile = "";
       UpdatePanel();
@@ -3939,6 +4141,9 @@ void MaybeBackup()
 int OnInit()
   {
    IndicatorSetString(INDICATOR_SHORTNAME, PP_VERSION);
+   // a menu brought back by MT5's Ctrl+Z (older versions deleted it) shows as an empty frame
+   if(ObjectFind(0, MenuObj()) >= 0)
+      ObjectSetInteger(0, MenuObj(), OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
    if(InpRiskValue <= 0)
       Print("PositionPlanner: risk value must be > 0");
 
@@ -3953,6 +4158,10 @@ int OnInit()
      {
       DropButton("EXPORT");
       DropButton("RESTORE");
+     }
+   if(!InpShowUndo)
+     {
+      DropButton("UNDO");
      }
    g_bakSig   = BoxesSig();   // the boxes as loaded are not a change -> no backup yet
    g_bakFirst = true;
@@ -4009,6 +4218,7 @@ int OnCalculate(const int rates_total,
                 const long &volume[],
                 const int &spread[])
   {
+   CheckEntryAlerts();
    // the visible (active / hovered) box follows every tick, like MT5's P&L
    if(!g_drag.on)
      {
@@ -4344,8 +4554,9 @@ void CloseMenu()
    if(g_menuId < 0)
       return;
    g_menuId = -1;
-   ObjectDelete(0, MenuObj());
-   ResourceFree(MenuRes());
+   // hidden, never deleted: MT5's own Ctrl+Z (undo object deletion) would bring a deleted menu
+   // back as an empty red frame
+   ObjectSetInteger(0, MenuObj(), OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
    ChartSetInteger(0, CHART_MOUSE_SCROLL, g_menuScrollWas);
    ChartRedraw();
   }
@@ -4383,6 +4594,7 @@ void MenuAction(const int row)
    Dbg("menu " + key);
    if(key == "LOCK")
      {
+      PushUndo();
       g_pos[i].locked = !g_pos[i].locked;
       DrawPos(g_pos[i]);
       DbgPos(g_pos[i].locked ? "locked" : "unlocked", g_pos[i]);
@@ -4436,6 +4648,7 @@ void OnButton(const string key)
             int i = FindPos(g_active);
             if(i >= 0)
               {
+               PushUndo();
                g_pos[i].locked = !g_pos[i].locked;
                DrawPos(g_pos[i]);
                DbgPos(g_pos[i].locked ? "locked" : "unlocked", g_pos[i]);
@@ -4448,6 +4661,9 @@ void OnButton(const string key)
                Dbg(g_hidden ? "hidden" : "shown");
               }
             else
+                  if(key == "UNDO")
+                     Undo();
+                  else
                   if(key == "CLEAR")
                     {
                      if(g_clearArmed != 0 && (GetTickCount() - g_clearArmed) < CLEAR_ARM_MS)
@@ -4628,7 +4844,10 @@ void HandleChartEvent(const int id, const long &lparam, const double &dparam, co
                Dbg(StringFormat("locked id=%d - deleted part restored", pid));
               }
             else
+              {
+               PushUndo();
                DeletePos(pid);
+              }
            }
         }
       return;
